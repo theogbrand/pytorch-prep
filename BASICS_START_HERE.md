@@ -415,6 +415,489 @@ def merge_lora_weights(base_weight, lora_A, lora_B, alpha, rank):
 
 ---
 
+## 7. Diffusion Models
+
+### Core Concept
+Diffusion models are generative models that learn to reverse a gradual noising process. They're energy-based models that have powered breakthroughs like Stable Diffusion, DALL-E, and increasingly, models like Nano Banana Pro.
+
+### The Diffusion Process
+
+#### Forward Process (Adding Noise)
+```python
+# Gradually add Gaussian noise over T timesteps
+q(x_t | x_{t-1}) = N(x_t; √(1-β_t) * x_{t-1}, β_t * I)
+
+# Direct sampling at any timestep t (using reparameterization)
+x_t = √(ᾱ_t) * x_0 + √(1-ᾱ_t) * ε
+# where ε ~ N(0, I) and ᾱ_t = ∏(1-β_i) for i=1 to t
+```
+
+#### Reverse Process (Denoising)
+```python
+# Learn to predict the noise at each step
+p_θ(x_{t-1} | x_t) = N(x_{t-1}; μ_θ(x_t, t), Σ_θ(x_t, t))
+```
+
+### Implementation Components
+
+#### 1. Noise Schedule
+```python
+def linear_beta_schedule(timesteps, beta_start=1e-4, beta_end=0.02):
+    """Linear noise schedule"""
+    return torch.linspace(beta_start, beta_end, timesteps)
+
+def cosine_beta_schedule(timesteps):
+    """Cosine schedule (often better)"""
+    steps = timesteps + 1
+    x = torch.linspace(0, timesteps, steps)
+    alphas_cumprod = torch.cos(((x / timesteps) + 0.008) / 1.008 * math.pi * 0.5) ** 2
+    alphas_cumprod = alphas_cumprod / alphas_cumprod[0]
+    betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
+    return torch.clip(betas, 0.0001, 0.9999)
+```
+
+#### 2. Forward Diffusion (Adding Noise)
+```python
+def q_sample(x_0, t, noise=None):
+    """
+    Sample from q(x_t | x_0) - add noise to clean image
+    x_0: original image (B, C, H, W)
+    t: timestep (B,)
+    """
+    if noise is None:
+        noise = torch.randn_like(x_0)
+
+    sqrt_alphas_cumprod_t = extract(sqrt_alphas_cumprod, t, x_0.shape)
+    sqrt_one_minus_alphas_cumprod_t = extract(sqrt_one_minus_alphas_cumprod, t, x_0.shape)
+
+    return sqrt_alphas_cumprod_t * x_0 + sqrt_one_minus_alphas_cumprod_t * noise
+```
+
+#### 3. Denoising Model (U-Net)
+```python
+class DenoisingModel(nn.Module):
+    """
+    Predicts noise ε_θ(x_t, t) given noisy input and timestep
+    """
+    def __init__(self, image_size, channels, time_emb_dim=256):
+        super().__init__()
+        # Time embedding
+        self.time_mlp = nn.Sequential(
+            SinusoidalPositionEmbeddings(time_emb_dim),
+            nn.Linear(time_emb_dim, time_emb_dim),
+            nn.GELU()
+        )
+
+        # U-Net architecture (simplified)
+        self.encoder = nn.ModuleList([...])  # Downsampling blocks
+        self.decoder = nn.ModuleList([...])  # Upsampling blocks
+
+    def forward(self, x, t):
+        # x: noisy image (B, C, H, W)
+        # t: timestep (B,)
+        t_emb = self.time_mlp(t)
+
+        # U-Net forward pass
+        # ... returns predicted noise
+        return noise_pred
+```
+
+#### 4. Training Loss
+```python
+def p_losses(model, x_0, t, noise=None):
+    """
+    Simple loss: predict the noise that was added
+    """
+    if noise is None:
+        noise = torch.randn_like(x_0)
+
+    # Add noise to get x_t
+    x_t = q_sample(x_0, t, noise=noise)
+
+    # Predict noise
+    noise_pred = model(x_t, t)
+
+    # MSE loss
+    loss = F.mse_loss(noise, noise_pred)
+    return loss
+```
+
+#### 5. Sampling (Generation)
+```python
+@torch.no_grad()
+def p_sample(model, x_t, t, t_index):
+    """
+    Sample x_{t-1} from x_t
+    """
+    # Predict noise
+    noise_pred = model(x_t, t)
+
+    # Extract coefficients
+    alpha_t = extract(alphas, t, x_t.shape)
+    alpha_cumprod_t = extract(alphas_cumprod, t, x_t.shape)
+    beta_t = extract(betas, t, x_t.shape)
+
+    # Compute x_{t-1} mean
+    x_0_pred = (x_t - sqrt_one_minus_alpha_cumprod_t * noise_pred) / sqrt_alpha_cumprod_t
+    x_0_pred = torch.clamp(x_0_pred, -1, 1)
+
+    mean = (x_t - beta_t * noise_pred / sqrt_one_minus_alpha_cumprod_t) / torch.sqrt(alpha_t)
+
+    if t_index == 0:
+        return mean
+    else:
+        noise = torch.randn_like(x_t)
+        return mean + torch.sqrt(beta_t) * noise
+
+@torch.no_grad()
+def sample(model, image_size, batch_size=16, channels=3):
+    """
+    Generate images from pure noise
+    """
+    # Start from pure noise
+    x_t = torch.randn((batch_size, channels, image_size, image_size))
+
+    # Iteratively denoise
+    for i in reversed(range(0, timesteps)):
+        t = torch.full((batch_size,), i, dtype=torch.long)
+        x_t = p_sample(model, x_t, t, i)
+
+    return x_t
+```
+
+### Energy-Based View
+
+Diffusion models can be viewed as energy-based models:
+```python
+# Score function (gradient of log probability)
+s_θ(x_t, t) = -∇_{x_t} log p_t(x_t)
+
+# Relation to denoising
+ε_θ(x_t, t) = -√(1-ᾱ_t) * s_θ(x_t, t)
+```
+
+### Key Innovations
+
+1. **DDPM (Denoising Diffusion Probabilistic Models)**
+   - Original framework
+   - T=1000 steps typical
+
+2. **DDIM (Denoising Diffusion Implicit Models)**
+   - Deterministic sampling
+   - Faster inference (10-50 steps)
+
+3. **Latent Diffusion (Stable Diffusion)**
+   - Diffuse in latent space (VAE encoded)
+   - Much faster than pixel-space diffusion
+
+### Practical Tips
+
+- **Timesteps**: Start with T=1000, reduce for faster inference
+- **Schedule**: Cosine often better than linear
+- **Conditioning**: Add class labels or text embeddings to time_mlp
+- **Guidance**: Classifier-free guidance improves sample quality
+
+### Applications Beyond Images
+
+- **Text-to-Image**: Stable Diffusion, DALL-E 2
+- **Audio**: WaveGrad, DiffWave
+- **Video**: Imagen Video, Make-A-Video
+- **3D**: DreamFusion, Point-E
+- **Proteins**: RFdiffusion
+- **Language**: Diffusion-LM (emerging)
+
+---
+
+## 8. World Models
+
+### Core Concept
+World models learn compressed spatial and temporal representations of environments. They enable agents to "imagine" and plan in a learned latent space, combining perception, prediction, and control.
+
+### Architecture Components
+
+#### 1. Vision (V) - Spatial Compression
+```python
+class VAE(nn.Module):
+    """
+    Compress high-dimensional observations (images) to latent z
+    """
+    def __init__(self, img_channels=3, latent_dim=32):
+        super().__init__()
+        # Encoder: image -> latent distribution
+        self.encoder = nn.Sequential(
+            nn.Conv2d(img_channels, 32, 4, stride=2),
+            nn.ReLU(),
+            nn.Conv2d(32, 64, 4, stride=2),
+            nn.ReLU(),
+            nn.Conv2d(64, 128, 4, stride=2),
+            nn.ReLU(),
+            nn.Flatten()
+        )
+        self.fc_mu = nn.Linear(128 * 4 * 4, latent_dim)
+        self.fc_logvar = nn.Linear(128 * 4 * 4, latent_dim)
+
+        # Decoder: latent -> reconstructed image
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, 128 * 4 * 4),
+            nn.Unflatten(1, (128, 4, 4)),
+            nn.ReLU(),
+            nn.ConvTranspose2d(128, 64, 4, stride=2),
+            nn.ReLU(),
+            nn.ConvTranspose2d(64, 32, 4, stride=2),
+            nn.ReLU(),
+            nn.ConvTranspose2d(32, img_channels, 4, stride=2),
+            nn.Sigmoid()
+        )
+
+    def encode(self, x):
+        h = self.encoder(x)
+        mu, logvar = self.fc_mu(h), self.fc_logvar(h)
+        return mu, logvar
+
+    def reparameterize(self, mu, logvar):
+        std = torch.exp(0.5 * logvar)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def forward(self, x):
+        mu, logvar = self.encode(x)
+        z = self.reparameterize(mu, logvar)
+        recon = self.decoder(z)
+        return recon, mu, logvar
+```
+
+#### 2. Memory (M) - Temporal Dynamics
+```python
+class MDN_RNN(nn.Module):
+    """
+    Mixture Density Network RNN
+    Predicts next latent state z_{t+1} given (z_t, a_t)
+    """
+    def __init__(self, latent_dim=32, action_dim=3, hidden_dim=256, n_gaussians=5):
+        super().__init__()
+        self.n_gaussians = n_gaussians
+
+        # RNN core
+        self.lstm = nn.LSTM(latent_dim + action_dim, hidden_dim, batch_first=True)
+
+        # MDN outputs: mu, sigma, pi for mixture of Gaussians
+        self.fc_mu = nn.Linear(hidden_dim, n_gaussians * latent_dim)
+        self.fc_sigma = nn.Linear(hidden_dim, n_gaussians * latent_dim)
+        self.fc_pi = nn.Linear(hidden_dim, n_gaussians)
+
+    def forward(self, z, action, hidden=None):
+        """
+        z: latent state (B, T, latent_dim)
+        action: action taken (B, T, action_dim)
+        """
+        # Concatenate state and action
+        x = torch.cat([z, action], dim=-1)  # (B, T, latent_dim + action_dim)
+
+        # LSTM forward
+        lstm_out, hidden = self.lstm(x, hidden)  # (B, T, hidden_dim)
+
+        # MDN parameters
+        mu = self.fc_mu(lstm_out)  # (B, T, n_gaussians * latent_dim)
+        sigma = torch.exp(self.fc_sigma(lstm_out))  # Ensure positive
+        pi = F.softmax(self.fc_pi(lstm_out), dim=-1)  # Mixture weights
+
+        # Reshape
+        B, T = z.shape[:2]
+        mu = mu.view(B, T, self.n_gaussians, -1)
+        sigma = sigma.view(B, T, self.n_gaussians, -1)
+
+        return mu, sigma, pi, hidden
+```
+
+#### 3. Controller (C) - Action Selection
+```python
+class Controller(nn.Module):
+    """
+    Simple linear controller: a_t = W * [z_t, h_t] + b
+    Often trained with evolutionary strategies (CMA-ES)
+    """
+    def __init__(self, latent_dim=32, hidden_dim=256, action_dim=3):
+        super().__init__()
+        self.fc = nn.Linear(latent_dim + hidden_dim, action_dim)
+
+    def forward(self, z, h):
+        """
+        z: latent state from VAE
+        h: hidden state from RNN
+        """
+        x = torch.cat([z, h], dim=-1)
+        action = torch.tanh(self.fc(x))  # Actions in [-1, 1]
+        return action
+```
+
+### Complete World Model Pipeline
+
+```python
+class WorldModel(nn.Module):
+    def __init__(self, img_channels=3, latent_dim=32, action_dim=3,
+                 hidden_dim=256, n_gaussians=5):
+        super().__init__()
+        self.vae = VAE(img_channels, latent_dim)
+        self.rnn = MDN_RNN(latent_dim, action_dim, hidden_dim, n_gaussians)
+        self.controller = Controller(latent_dim, hidden_dim, action_dim)
+
+    def forward(self, obs, action=None, hidden=None):
+        # Encode observation
+        z_mu, z_logvar = self.vae.encode(obs)
+        z = self.vae.reparameterize(z_mu, z_logvar)
+
+        if action is not None:
+            # Predict next state
+            mu, sigma, pi, hidden = self.rnn(z, action, hidden)
+            return z, mu, sigma, pi, hidden
+        else:
+            # Generate action
+            h = hidden[0][-1] if hidden else torch.zeros(z.shape[0], 256)
+            action = self.controller(z, h)
+            return action
+```
+
+### Training Procedure
+
+```python
+# Stage 1: Train VAE on observation data
+def train_vae(vae, dataloader, epochs=10):
+    optimizer = torch.optim.Adam(vae.parameters(), lr=1e-3)
+    for epoch in range(epochs):
+        for obs in dataloader:
+            recon, mu, logvar = vae(obs)
+
+            # VAE loss = reconstruction + KL divergence
+            recon_loss = F.mse_loss(recon, obs, reduction='sum')
+            kl_loss = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+            loss = recon_loss + kl_loss
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+# Stage 2: Train RNN to predict latent dynamics
+def train_rnn(vae, rnn, dataloader, epochs=10):
+    optimizer = torch.optim.Adam(rnn.parameters(), lr=1e-3)
+    vae.eval()  # Freeze VAE
+
+    for epoch in range(epochs):
+        for obs_seq, action_seq in dataloader:
+            # Encode sequence
+            with torch.no_grad():
+                z_seq = vae.encode(obs_seq)[0]  # Use mu only
+
+            # Predict next states
+            mu, sigma, pi, _ = rnn(z_seq[:, :-1], action_seq[:, :-1])
+
+            # MDN loss (negative log-likelihood)
+            loss = mdn_loss(z_seq[:, 1:], mu, sigma, pi)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+# Stage 3: Train controller (often with CMA-ES, not backprop)
+def train_controller_evolutionary(world_model, env, generations=100):
+    """
+    Use CMA-ES to optimize controller weights
+    Fitness = cumulative reward in imagined rollouts
+    """
+    import cma
+
+    # Flatten controller parameters
+    x0 = flatten(world_model.controller.parameters())
+
+    es = cma.CMAEvolutionStrategy(x0, 0.5)
+
+    for generation in range(generations):
+        solutions = es.ask()
+
+        # Evaluate each solution
+        fitness = []
+        for solution in solutions:
+            # Load weights into controller
+            load_flat_params(world_model.controller, solution)
+
+            # Rollout in latent space (imagination)
+            reward = evaluate_in_dream(world_model, env)
+            fitness.append(reward)
+
+        es.tell(solutions, [-f for f in fitness])  # Minimize negative reward
+```
+
+### Differential Imaging / Predictive Coding
+
+```python
+class PredictiveCodingWorldModel(nn.Module):
+    """
+    Alternative: predict only the difference (error) between frames
+    More efficient for video and temporal data
+    """
+    def __init__(self, channels=3):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Conv2d(channels * 2, 64, 3, padding=1),  # Current + previous frame
+            nn.ReLU(),
+            nn.Conv2d(64, 64, 3, padding=1),
+            nn.ReLU()
+        )
+
+        self.predictor = nn.Sequential(
+            nn.Conv2d(64, 64, 3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(64, channels, 3, padding=1)
+        )
+
+    def forward(self, frame_t, frame_t_minus_1):
+        # Concatenate consecutive frames
+        x = torch.cat([frame_t, frame_t_minus_1], dim=1)
+        features = self.encoder(x)
+
+        # Predict frame difference
+        diff_pred = self.predictor(features)
+
+        # Reconstruct next frame
+        frame_t_plus_1_pred = frame_t + diff_pred
+        return frame_t_plus_1_pred, diff_pred
+
+# Loss: minimize prediction error
+def differential_loss(model, frame_seq):
+    total_loss = 0
+    for t in range(len(frame_seq) - 2):
+        frame_pred, diff_pred = model(frame_seq[t+1], frame_seq[t])
+
+        # Error in predicted next frame
+        loss = F.mse_loss(frame_pred, frame_seq[t+2])
+        total_loss += loss
+
+    return total_loss / (len(frame_seq) - 2)
+```
+
+### Key Applications
+
+1. **Model-Based RL**: Plan in latent space instead of pixel space
+2. **Video Prediction**: Predict future frames for robotics
+3. **Sim-to-Real Transfer**: Learn dynamics from simulation
+4. **Anomaly Detection**: High prediction error = unusual event
+5. **Data Augmentation**: Generate synthetic training data
+
+### Advantages
+
+- **Sample Efficiency**: Learn from fewer real environment interactions
+- **Planning**: Imagine consequences before acting
+- **Interpretability**: Visualize what agent expects to happen
+- **Transfer**: Latent representations generalize across tasks
+
+### Challenges
+
+- **Model Error Accumulation**: Errors compound over long horizons
+- **Partial Observability**: Hard to model unobserved state
+- **Stochasticity**: Need probabilistic models (MDN) for randomness
+- **Computational Cost**: Training three separate components
+
+---
+
 ## Next Steps
 
 Once you've mastered these basics:
